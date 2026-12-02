@@ -20,6 +20,8 @@ CritiqueFocus = Literal[
     "untrimmed_corner",
     "duplicate_entities",
     "construction_left",
+    "property_override",
+    "dimension_truth",
     "gdt",
     "pid_dangling_line",
     "pid_duplicate_tag",
@@ -27,12 +29,14 @@ CritiqueFocus = Literal[
     "pid_untagged_instrument",
     "pid_illegal_tag",
     "pid_unconnected_equipment",
+    "pid_line_through_symbol",
     "mech_missing_centreline",
     "mech_unhatched_section",
     "mech_view_misaligned",
     "mech_duplicate_dimension",
     "mech_thread_unrepresented",
     "mech_bom_balloon_mismatch",
+    "model_drift",
     "arch_room_unlabelled",
     "arch_wall_gap",
     "arch_opening_clash",
@@ -49,6 +53,8 @@ ALL_CRITIQUE_FOCUSES: tuple[CritiqueFocus, ...] = (
     "untrimmed_corner",
     "duplicate_entities",
     "construction_left",
+    "property_override",
+    "dimension_truth",
     "gdt",
     "pid_dangling_line",
     "pid_duplicate_tag",
@@ -56,12 +62,14 @@ ALL_CRITIQUE_FOCUSES: tuple[CritiqueFocus, ...] = (
     "pid_untagged_instrument",
     "pid_illegal_tag",
     "pid_unconnected_equipment",
+    "pid_line_through_symbol",
     "mech_missing_centreline",
     "mech_unhatched_section",
     "mech_view_misaligned",
     "mech_duplicate_dimension",
     "mech_thread_unrepresented",
     "mech_bom_balloon_mismatch",
+    "model_drift",
     "arch_room_unlabelled",
     "arch_wall_gap",
     "arch_opening_clash",
@@ -89,6 +97,10 @@ class PlanSpec:
     requirements: dict = field(default_factory=dict)
     spec_hash: str | None = None
     preflight_status: Literal["ready", "skipped"] = "skipped"
+    # v1.7.0 (B15 residue): the digest of the typed set the plan carries, and
+    # whether drawing_plan(persist_requirements=True) wrote it into the drawing.
+    requirement_digest: str | None = None
+    requirements_persisted: bool = False
 
     def to_dict(self) -> dict:
         return {
@@ -102,6 +114,8 @@ class PlanSpec:
             "requirements": dict(self.requirements),
             "spec_hash": self.spec_hash,
             "preflight_status": self.preflight_status,
+            "requirement_digest": self.requirement_digest,
+            "requirements_persisted": self.requirements_persisted,
         }
 
 

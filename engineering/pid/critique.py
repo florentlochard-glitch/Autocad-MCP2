@@ -1,7 +1,9 @@
-"""Six P&ID focuses over one graph per critique run.
+"""Seven P&ID focuses over one graph per critique run.
 
 Every check is pure over the graph dict; ``run_critique`` builds the graph once
-into the per-run ``shared`` context so six focuses cost one read. A drawing
+into the per-run ``shared`` context so seven focuses cost one read. The seventh,
+``pid_line_through_symbol`` (1.8-20), needs the graph's geometry, so the run's
+graph is built with it. A drawing
 with no recognised P&ID symbol yields no issues — mechanical sheets are never
 scored here.
 
@@ -24,9 +26,12 @@ import math
 from typing import TYPE_CHECKING
 
 from engineering.plan_spec import Issue
+from engineering.qa_coverage import domain_row
+from engineering.qa_scan import qa_snapshot, shared_index
 
-from .graph import build_graph
-from .lines import LINE_CLASSES
+from .graph import NO_LOOP_NOTE, build_graph
+from .lines import LINE_CLASSES, flatten_bulges
+from .router import box_entered
 from .tags import parse_tag
 
 if TYPE_CHECKING:
@@ -39,6 +44,7 @@ PID_FOCUSES = (
     "pid_untagged_instrument",
     "pid_illegal_tag",
     "pid_unconnected_equipment",
+    "pid_line_through_symbol",
 )
 _KEY = "pid_graph"
 
@@ -189,25 +195,40 @@ def _dangling(graph: dict) -> list[Issue]:
 
 
 def _duplicate_tags(graph: dict) -> list[Issue]:
-    seen: dict[str, list[str]] = {}
+    """One issue per tag carried by more than one symbol.
+
+    An error only when at least two of the carriers state the tag themselves
+    (an attribute or the payload); a tag the reader guessed from nearby text
+    (``tag_source == "text"``) cannot fail the gate on its own, so a duplicate
+    that rests on a guess is a warning (backlog W3-T16-07).
+    """
+    seen: dict[str, list[dict]] = {}
     for node in _scored_nodes(graph):
         # connectors carry free text ("TO P&ID-002"), never a unique tag
         if node.get("tag") and node["kind"] != "connector":
-            seen.setdefault(node["tag"].upper(), []).append(node["id"])
-    return [
-        Issue(
-            "error",
-            "pid_duplicate_tag",
-            f"Tag {tag} is carried by {len(handles)} symbols.",
-            handles,
-            {
-                "tag": tag,
-                "hint": "block_set_attributes(handle, {'TAG'|'FUNC'/'LOOP': ...}) on all but one",
-            },
+            seen.setdefault(node["tag"].upper(), []).append(node)
+    out = []
+    for tag, carriers in seen.items():
+        if len(carriers) < 2:
+            continue
+        sources = {n["id"]: n.get("tag_source") for n in carriers}
+        stated = sum(1 for source in sources.values() if source != "text")
+        out.append(
+            Issue(
+                "error" if stated >= 2 else "warning",
+                "pid_duplicate_tag",
+                f"Tag {tag} is carried by {len(carriers)} symbols"
+                + ("." if stated >= 2 else " (read from nearby text, not stated by the symbol)."),
+                [n["id"] for n in carriers],
+                {
+                    "tag": tag,
+                    "tag_sources": sources,
+                    "hint": "block_set_attributes(handle, {'TAG'|'FUNC'/'LOOP': ...}) "
+                    "on all but one",
+                },
+            )
         )
-        for tag, handles in seen.items()
-        if len(handles) > 1
-    ]
+    return out
 
 
 def _edge_kind(line_class: str | None) -> str | None:
@@ -263,24 +284,33 @@ def _incompatible(graph: dict) -> list[Issue]:
     return out
 
 
+def _no_loop(node: dict) -> bool:
+    """An instrument whose FUNC has no LOOP: the graph says so in its notes."""
+    return node["kind"] == "instrument" and NO_LOOP_NOTE in (node.get("notes") or ())
+
+
 def _untagged(graph: dict) -> list[Issue]:
+    """An instrument with no tag, or with FUNC but no LOOP (the composed tag is
+    then the bare letters, which used to file as an illegal tag)."""
     return [
         Issue(
             "warning",
             "pid_untagged_instrument",
-            f"Instrument {n['id']} has no tag.",
+            f"Instrument {n['id']} has no loop number (FUNC {n['tag']}, LOOP empty)."
+            if n.get("tag")
+            else f"Instrument {n['id']} has no tag.",
             [n["id"]],
             {"hint": "block_set_attributes(handle, {'FUNC': 'FIC', 'LOOP': '101'})"},
         )
         for n in graph["nodes"]
-        if n["kind"] == "instrument" and not n.get("tag")
+        if n["kind"] == "instrument" and (not n.get("tag") or _no_loop(n))
     ]
 
 
 def _illegal(graph: dict) -> list[Issue]:
     out = []
     for n in _scored_nodes(graph):
-        if not n.get("tag") or n["kind"] == "connector":
+        if not n.get("tag") or n["kind"] == "connector" or _no_loop(n):
             continue
         parsed = parse_tag(n["tag"], kind="instrument" if n["kind"] == "instrument" else "auto")
         if not parsed["valid"]:
@@ -312,6 +342,80 @@ def _unconnected(graph: dict) -> list[Issue]:
     ]
 
 
+def _through_symbol(graph: dict) -> list[Issue]:
+    """A P&ID line segment entering the drawn box of a symbol that is not one
+    of its ends (1.8-20). Read from the graph built with geometry: node
+    ``bbox`` (attributes excluded) and edge ``vertices`` / ``bulges`` (an arc
+    flattened to 0.05 mm). Entering means reaching more than the graph's
+    ``tolerance`` inside every wall, so a line along a symbol's edge or
+    touching a corner is not a finding. A box that holds either end of the
+    line is never scored: that symbol is the line's end in all but the
+    reader's port match (a dangling end is the dangling focus's), and a sheet
+    frame read as a node encloses every line. Only evidenced lines and
+    recognised symbols are scored; a graph without geometry yields nothing.
+    """
+    tolerance = float(graph.get("tolerance", 0.5))
+    evidenced = _evidenced_edges(graph)
+    symbols = [n for n in _scored_nodes(graph) if n.get("bbox")]
+    out = []
+    for edge in graph["edges"]:
+        vertices = edge.get("vertices")
+        if edge["id"] not in evidenced or not vertices or len(vertices) < 2:
+            continue
+        ends = {ref["node"] for ref in (edge["from"], edge["to"]) if ref and "node" in ref}
+        points = flatten_bulges(vertices, edge.get("bulges") or [])
+        first = (float(vertices[0][0]), float(vertices[0][1]))
+        last = (float(vertices[-1][0]), float(vertices[-1][1]))
+        for node in symbols:
+            if node["id"] in ends or node.get("space") != edge.get("space"):
+                continue
+            box = tuple(float(v) for v in node["bbox"])
+            grown = (box[0] - tolerance, box[1] - tolerance, box[2] + tolerance, box[3] + tolerance)
+            if any(
+                grown[0] <= p[0] <= grown[2] and grown[1] <= p[1] <= grown[3] for p in (first, last)
+            ):
+                continue
+            segment = next(
+                (
+                    k
+                    for k, (a, b) in enumerate(zip(points, points[1:], strict=False))
+                    if box_entered(a, b, box, tolerance)
+                ),
+                None,
+            )
+            if segment is None:
+                continue
+            name = node.get("tag") or node["id"]
+            out.append(
+                Issue(
+                    "error",
+                    "pid_line_through_symbol",
+                    f"Line {edge['id']} runs through {node['kind']} {name}, which is not one "
+                    "of its ends.",
+                    [edge["id"], node["id"]],
+                    {
+                        "symbol": node["id"],
+                        "tag": node.get("tag"),
+                        "bbox": list(box),
+                        "hint": "redraw it with pid_line_draw(..., route='avoid') or "
+                        "pid_from_spec with sheet.routing='avoid', or move the symbol",
+                    },
+                )
+            )
+    return out
+
+
+def strip_geometry(graph: dict) -> dict:
+    """The graph without the geometry a critique run read (node ``bbox``, edge
+    ``vertices`` / ``bulges``): the shape ``build_graph`` returns by default."""
+    out = dict(graph)
+    out["nodes"] = [{k: v for k, v in n.items() if k != "bbox"} for n in graph["nodes"]]
+    out["edges"] = [
+        {k: v for k, v in e.items() if k not in ("vertices", "bulges")} for e in graph["edges"]
+    ]
+    return out
+
+
 _CHECKS = {
     "pid_dangling_line": _dangling,
     "pid_duplicate_tag": _duplicate_tags,
@@ -319,6 +423,7 @@ _CHECKS = {
     "pid_untagged_instrument": _untagged,
     "pid_illegal_tag": _illegal,
     "pid_unconnected_equipment": _unconnected,
+    "pid_line_through_symbol": _through_symbol,
 }
 
 
@@ -328,11 +433,33 @@ def issues_for(focus: str, graph: dict) -> list[Issue]:
     return _CHECKS[focus](graph)
 
 
+#: The graph a run stands in when no space holds an INSERT: nodes come only
+#: from INSERTs, so such a drawing has no P&ID content to score.
+_NO_SYMBOLS = {"nodes": [], "edges": [], "junctions": [], "dangling": [], "skipped": "no INSERT"}
+
+
+async def _critique_graph(backend: AutoCADBackend, shared: dict) -> dict:
+    """The run's graph. The QA snapshot (``engineering/qa_scan.py``) is read
+    first: a complete read with no INSERT in any space cannot hold a recognised
+    symbol, and the graph - whose classification loop runs on the event loop -
+    is not built for it. An incomplete read builds the graph as before."""
+    snap, coverage = await qa_snapshot(backend, shared)
+    if coverage.complete and snap is not None and not any(r.type == "INSERT" for r in snap.records):
+        return dict(_NO_SYMBOLS)
+    # With geometry: pid_line_through_symbol reads node boxes and edge vertices.
+    return await build_graph(
+        backend, include_foreign=True, include_geometry=True, include_boxes=True
+    )
+
+
 def _make(focus: str):
     async def check(backend: AutoCADBackend, shared: dict) -> list[Issue]:
-        graph = shared.get(_KEY)
-        if graph is None:
-            graph = shared[_KEY] = await build_graph(backend, include_foreign=True)
+        async def build(b):
+            return await _critique_graph(b, shared)
+
+        graph = await shared_index(shared, _KEY, build, backend)
+        present = has_pid_content(graph)
+        domain_row(shared, focus, present=present, n=len(_scored_nodes(graph)) if present else 0)
         return issues_for(focus, graph)
 
     check.needs_shared = True  # type: ignore[attr-defined]

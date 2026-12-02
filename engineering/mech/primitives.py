@@ -37,6 +37,9 @@ class Line(NamedTuple):
     p1: Pt
     p2: Pt
     role: Role = "visible"
+    #: The part feature this primitive draws ("" for the body). v1.7.0 (B17):
+    #: written onto the entity as an ACADMCP_MECH feature tag.
+    feature: str = ""
 
 
 class Arc(NamedTuple):
@@ -47,18 +50,21 @@ class Arc(NamedTuple):
     start_deg: float
     end_deg: float
     role: Role = "visible"
+    feature: str = ""
 
 
 class Circle(NamedTuple):
     center: Pt
     radius: float
     role: Role = "visible"
+    feature: str = ""
 
 
 class Poly(NamedTuple):
     points: tuple[Pt, ...]
     closed: bool = False
     role: Role = "visible"
+    feature: str = ""
 
 
 class HatchArea(NamedTuple):
@@ -70,6 +76,7 @@ class HatchArea(NamedTuple):
 
     loops: tuple[tuple[Pt, ...], ...]
     material: str = "steel"
+    feature: str = ""
 
 
 class Text(NamedTuple):
@@ -78,6 +85,7 @@ class Text(NamedTuple):
     height: float = 3.5
     rotation: float = 0.0
     role: Role = "text"
+    feature: str = ""
 
 
 class DimIntent(NamedTuple):
@@ -105,6 +113,14 @@ def layer_for(prim: Prim) -> str:
         return ROLE_LAYER[role]
     except KeyError:
         raise ValueError(f"unknown line role {role!r}; roles are {', '.join(ROLES)}") from None
+
+
+def with_feature(prim: Prim, feature: str) -> Prim:
+    """``prim`` tagged with the feature it draws. A tag it already carries stays:
+    the first feature to claim a primitive is the one it draws."""
+    if getattr(prim, "feature", "") or not feature:
+        return prim
+    return prim._replace(feature=str(feature))
 
 
 def _on_circle(center: Pt, radius: float, deg: float) -> Pt:
@@ -166,6 +182,38 @@ def bbox(prims: Iterable[Prim]) -> tuple[float, float, float, float]:
     if not xs:
         raise ValueError("bbox: no primitives to bound")
     return (min(xs), min(ys), max(xs), max(ys))
+
+
+#: Decimals a coordinate is rounded to before :func:`prims_digest` hashes it:
+#: far below any drawn difference, far above float noise.
+DIGEST_DECIMALS = 9
+
+
+def _canonical(value):
+    if isinstance(value, bool) or value is None or isinstance(value, str):
+        return value
+    if isinstance(value, (int, float)):
+        return round(float(value), DIGEST_DECIMALS) + 0.0  # + 0.0 folds -0.0 into 0.0
+    if isinstance(value, (tuple, list)):
+        return [_canonical(item) for item in value]
+    raise TypeError(f"prims_digest: cannot canonicalise {type(value).__name__}")
+
+
+def prims_digest(prims: Iterable[Prim]) -> str:
+    """sha256 of a primitive list, every number rounded to ``DIGEST_DECIMALS``.
+
+    v1.8.0 (plan item 1.8-19): a view record stores the digest of the WCS
+    primitives it was drawn from, so a later revision can tell "the view engine
+    no longer draws this model the way it was drawn" (``model_drift``) from
+    "somebody moved a line by hand" (``hand_edited_tagged_entity``). Every field
+    counts - type, coordinates, role, feature, a hatch's material, a text.
+    """
+    import hashlib
+    import json
+
+    rows = [[type(prim).__name__, _canonical(tuple(prim))] for prim in prims]
+    text = json.dumps(rows, separators=(",", ":"), ensure_ascii=True)
+    return hashlib.sha256(text.encode("ascii")).hexdigest()
 
 
 def _map_points(prim: Prim, fn) -> Prim:
