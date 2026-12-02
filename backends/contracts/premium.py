@@ -11,8 +11,6 @@ import math
 from abc import ABC, abstractmethod
 from typing import TYPE_CHECKING, Any
 
-from backends.quarantine import DocumentQuarantineError
-
 if TYPE_CHECKING:
     from backends.base import EntityInfo
     from engineering.plan_spec import (
@@ -24,6 +22,26 @@ if TYPE_CHECKING:
         SheetSize,
         SnapType,
     )
+
+
+#: Slack on a segment's parameter: an intersection computed at a drawn end
+#: lands within it.
+_ON_SEGMENT_TOL = 1e-9
+
+
+def _on_entity(kind: str, props: dict, point) -> bool:
+    """Does ``point`` - already on the infinite line, or on the circle - lie on
+    the drawn entity? A LINE checks the parameter along its segment."""
+    if kind != "LINE":
+        return True
+    x1, y1 = float(props["start"][0]), float(props["start"][1])
+    x2, y2 = float(props["end"][0]), float(props["end"][1])
+    dx, dy = x2 - x1, y2 - y1
+    length2 = dx * dx + dy * dy
+    if length2 == 0.0:
+        return math.dist((x1, y1), point) <= _ON_SEGMENT_TOL
+    t = ((point[0] - x1) * dx + (point[1] - y1) * dy) / length2
+    return -_ON_SEGMENT_TOL <= t <= 1.0 + _ON_SEGMENT_TOL
 
 
 class PremiumContract(ABC):
@@ -94,12 +112,21 @@ class PremiumContract(ABC):
         notes: list[str] | None = None,
         requirements: dict | None = None,
         spec_hash: str | None = None,
+        persist_requirements: bool = False,
     ) -> PlanSpec:
         """Commit a drawing intent before any geometry is created.
         Returns a PlanSpec and stores it on the backend; read it back with
         `get_plan_spec()`. (N8: the previous claim that `drawing_critique`
         replays this plan was untrue — critique runs geometric checks, not a
-        plan diff.)"""
+        plan diff.)
+
+        v1.7.0 (B15 residue): typed ``requirements["items"]`` are parsed (a
+        malformed item raises with its path) and the plan carries their
+        digest. ``persist_requirements=True`` also writes the set - typed
+        items and any legacy ``dimensions`` - into the drawing as the
+        ACADMCP_REQUIREMENTS record, so a reopened file carries it; with
+        neither it is refused ("nothing to read"). When parsing or storing
+        fails, nothing is stored and no plan is committed."""
         from engineering.plan_spec import PlanSpec
 
         await self._ensure_document_state()
@@ -142,6 +169,18 @@ class PremiumContract(ABC):
             dim_style = normalized_plan["dim_style"]
             requirements = normalized_plan["requirements"]
 
+        typed = None
+        if persist_requirements or "items" in (requirements or {}):
+            from engineering.verification.requirements import parse_requirements
+
+            typed = parse_requirements(dict(requirements or {}))
+        persisted = False
+        if persist_requirements:
+            from engineering.verification.requirements import store_requirements
+
+            await store_requirements(self, typed)
+            persisted = True
+
         plan = PlanSpec(
             intent=str(intent),
             sheet_size=sheet_size,
@@ -153,6 +192,8 @@ class PremiumContract(ABC):
             requirements=dict(requirements or {}),
             spec_hash=spec_hash,
             preflight_status=preflight_status,
+            requirement_digest=None if typed is None else typed.digest(),
+            requirements_persisted=persisted,
         )
         self._plan_spec = plan
         return plan
@@ -160,14 +201,20 @@ class PremiumContract(ABC):
     async def drawing_critique(
         self,
         focus: list[CritiqueFocus] | None = None,
+        *,
+        shared: dict | None = None,
     ) -> list[Issue]:
         """Run premium-quality geometric checks; return zero issues before
         `drawing_finalize`. `focus=None` runs all checks. (N8: this does NOT
-        replay the committed PlanSpec — it inspects the live drawing geometry.)"""
+        replay the committed PlanSpec — it inspects the live drawing geometry.)
+
+        `shared` is the run context `run_critique` reads its all-spaces
+        snapshot and domain indexes from; pass the dict the validator used so
+        a finalize reads the drawing once."""
         from engineering.critique import run_critique
 
         await self._ensure_document_state()
-        return await run_critique(self, focus)
+        return await run_critique(self, focus, shared=shared)
 
     def get_plan_spec(self) -> dict | None:
         """Return the PlanSpec committed by `drawing_plan` as a dict, or None
@@ -379,10 +426,30 @@ class PremiumContract(ABC):
         Supports LINE-LINE, LINE-CIRCLE, and CIRCLE-CIRCLE cases. When
         multiple intersections exist (e.g. two circles), ``ref_x``/``ref_y``
         selects the candidate nearest to that reference point. If omitted the
-        first candidate is returned.
+        first candidate is returned. ``point_intersection_detail`` also says
+        whether the point lies on both drawn entities.
 
         Raises RuntimeError when no real intersection exists or entity types
         are unsupported.
+        """
+        found = await self.point_intersection_detail(handle1, handle2, ref_x, ref_y)
+        return (found["x"], found["y"])
+
+    async def point_intersection_detail(
+        self,
+        handle1: str,
+        handle2: str,
+        ref_x: float | None = None,
+        ref_y: float | None = None,
+    ) -> dict:
+        """The intersection point and whether it lies on both drawn entities (v1.7.0, B18).
+
+        A LINE is intersected as the infinite line through it, so the point may
+        lie beyond a segment's ends: ``on_first`` / ``on_second`` say whether it
+        lies on each drawn segment (its parameter along the segment within
+        [0, 1], to 1e-9); a CIRCLE always holds its own intersection points.
+        Returns ``{"x", "y", "on_first", "on_second", "on_both", "candidates"}``.
+        Refusals are ``point_intersection``'s.
         """
         info1 = await self.entity_get(handle1)
         info2 = await self.entity_get(handle2)
@@ -450,14 +517,25 @@ class PremiumContract(ABC):
                 "Supported: LINE-LINE, LINE-CIRCLE, CIRCLE-CIRCLE."
             )
 
-        if len(candidates) == 1:
-            return candidates[0]
-        if ref_x is not None and ref_y is not None:
-            return min(
+        # a tangent touch solves to the same point twice: one intersection
+        candidates = list(dict.fromkeys(candidates))
+        if len(candidates) > 1 and ref_x is not None and ref_y is not None:
+            chosen = min(
                 candidates,
                 key=lambda p: (p[0] - float(ref_x)) ** 2 + (p[1] - float(ref_y)) ** 2,
             )
-        return candidates[0]
+        else:
+            chosen = candidates[0]
+        on_first = _on_entity(t1, props1, chosen)
+        on_second = _on_entity(t2, props2, chosen)
+        return {
+            "x": float(chosen[0]),
+            "y": float(chosen[1]),
+            "on_first": on_first,
+            "on_second": on_second,
+            "on_both": on_first and on_second,
+            "candidates": len(candidates),
+        }
 
     async def point_tangent(
         self,
@@ -583,26 +661,38 @@ class PremiumContract(ABC):
         self,
         layer: str | None = None,
     ) -> dict:
-        """Delete every entity on the active layer set's construction layer.
-        Must be called before `drawing_finalize`."""
+        """Delete every entity on the active layer set's construction layer, in
+        model space and every paper layout, however many there are. Must be
+        called before `drawing_finalize`.
+
+        It read `entity_list(limit=5000)` of the current space, while
+        `construction_left` reads every space: a construction line on a paper
+        layout, or the 5,001st one, was flagged with "call construction_clear()"
+        and survived the call (W1 review). `deleted_handles` names what went;
+        `failed` names an entity that could not be deleted (a locked layer on
+        the live engine) with the reason, rather than skipping it silently.
+        A quarantine refusal propagates: "deleted: 0" would read as "nothing
+        to clear" on a document the backend has declared untrusted.
+        """
         layer = layer or self._role_layer("construction")
-        try:
-            ents = await self.entity_list(layer_filter=layer, limit=5000)
-        except DocumentQuarantineError:
-            # "deleted: 0" here would read as "there was nothing to clear" on a
-            # document the backend has declared untrusted -- and this is step 9
-            # of the standard workflow, immediately before finalize.
-            raise
-        except Exception:
-            ents = []
-        deleted = 0
-        for ent in ents:
-            try:
-                await self.entity_delete(ent.handle)
-                deleted += 1
-            except Exception:
-                continue
-        return {"ok": True, "layer": layer, "deleted": deleted}
+        result = await self._delete_layer_entities(layer)
+        return {
+            "ok": True,
+            "layer": layer,
+            "deleted": len(result["deleted"]),
+            "deleted_handles": list(result["deleted"]),
+            "failed": list(result["failed"]),
+        }
+
+    @abstractmethod
+    async def _delete_layer_entities(self, layer: str) -> dict:
+        """Delete every entity on `layer` (case-insensitive, as layer names
+        are) in model space and every paper layout, in one locked call.
+
+        Returns ``{"deleted": [handle, ...], "failed": [{"handle", "error"}]}``.
+        Backend-specific: headless walks every ezdxf layout; live walks each
+        ``Layout.Block`` (members measured on AutoCAD 2026)."""
+        ...
 
     async def drawing_apply_iso_layers(
         self,
@@ -618,108 +708,220 @@ class PremiumContract(ABC):
 
     async def dimension_auto(
         self,
-        handles: list[str],
+        handles: list[str] | None = None,
         style: DimStyle = "chain",
         offset: float = 10.0,
         layer: str | None = None,
+        *,
+        selector: dict | None = None,
+        include: list[str] | None = None,
+        group_equal: bool = False,
+        skip_existing: bool = True,
+        dry_run: bool = False,
     ) -> list[EntityInfo]:
-        """Generate ISO 129 dimensions across `handles` in the chosen style
-        (chain | baseline | ordinate). `offset` is the dimension-line
-        distance from the reference geometry (mm). `layer` defaults to the
-        active layer set's dimension layer (DIM, or M-DIMEN-T-N for iso13567)."""
-        if not handles:
-            return []
-        dim_layer = layer or self._role_layer("dim")
-        if style not in ("chain", "baseline", "ordinate"):
+        """Dimension a part in one call (v2, 1.8.0 plan item 1.8-13).
+
+        Exactly one of ``handles`` / ``selector`` (an ``entity_select_smart``
+        predicate) names the entities. LINEs get the ``style`` run 1.7 drew;
+        LWPOLYLINE straight segments a chain per side (oblique ones aligned);
+        CIRCLEs a diameter, ARCs a radius, both with the text outside the part
+        box; ``overall`` the selection's width and height
+        (``engineering/dimension_auto.py`` plans it, the ``dimension_*``
+        contracts draw it, so both engines draw the same plan).
+        ``skip_existing`` binds every existing DIMENSION through
+        ``engineering/verification/binding.py`` and skips a planned one that
+        measures the same feature. ``dry_run`` plans and draws nothing.
+
+        Returns a :class:`engineering.dimension_auto.DimensionAutoResult`: the
+        list of the dimensions drawn (as 1.7 returned) carrying
+        ``skipped_existing``, ``omitted`` (every entity not dimensioned, with
+        its reason - never dropped), ``redundant`` and the ``dim_overlap``
+        self-check of what was drawn. ``layer`` defaults to the active layer
+        set's dimension layer (DIM, or M-DIMEN-T-N for iso13567).
+        """
+        from engineering import dimension_auto as da
+
+        if style not in da.STYLES:
             raise RuntimeError(
                 f"dimension_auto: unknown style '{style}'. Use 'chain', 'baseline', or 'ordinate'."
             )
-        segs: list[tuple[float, float, float, float]] = []
-        for h in handles:
-            ent = await self.entity_get(h)
-            if ent.type != "LINE":
-                raise RuntimeError(
-                    f"dimension_auto V1: only LINE entities supported (handle {h} is {ent.type})."
-                )
-            s = ent.properties.get("start")
-            e = ent.properties.get("end")
-            if s is None or e is None:
-                raise RuntimeError(f"dimension_auto: line {h} missing start/end.")
-            segs.append((float(s[0]), float(s[1]), float(e[0]), float(e[1])))
+        kinds = da.parse_include(include)
+        if (handles is None) == (selector is None):
+            from engineering.errors import InvalidArgsError
 
-        off = float(offset)
-        results: list[EntityInfo] = []
+            raise InvalidArgsError(
+                "invalid_args: dimension_auto: give exactly one of handles (a list of entity "
+                "handles) or selector (an entity_select_smart predicate such as "
+                "{'layer': 'GEOMETRY'}); "
+                + ("neither was given." if handles is None else "both were given.")
+            )
+        dim_layer = layer or self._role_layer("dim")
+        if handles is not None:
+            if not handles:
+                return da.DimensionAutoResult(layer=dim_layer, dry_run=dry_run)
+            infos = [await self.entity_get(h) for h in handles]
+        else:
+            infos = await self.entity_select_smart(da.parse_selector(selector))
+        sources, omitted = da.normalize(infos)
+        plan = da.plan_dimensions(
+            sources, style=style, offset=float(offset), include=kinds, group_equal=group_equal
+        )
+        omitted.extend(plan.omitted)
+        planned, skipped = plan.dims, []
+        if skip_existing and planned:
+            existing, eps = await self._dimension_auto_existing()
+            planned, skipped = da.match_existing(planned, existing, eps)
+        if dry_run:
+            return da.DimensionAutoResult(
+                skipped_existing=skipped,
+                omitted=omitted,
+                redundant=plan.redundant,
+                planned=planned,
+                dry_run=True,
+                layer=dim_layer,
+            )
+        tags = await self._dimension_auto_tags({dim.source for dim in planned if dim.source})
+        created: list[EntityInfo] = []
+        if planned:
+            # live ActiveX will not create a layer on assignment (CLAUDE.md)
+            await self._ensure_layer(dim_layer)
+        for dim in planned:
+            created.append(await self._dimension_auto_draw(dim, dim_layer, tags.get(dim.source)))
+        overlap = await self._dimension_auto_overlap([info.handle for info in created])
+        return da.DimensionAutoResult(
+            created,
+            skipped_existing=skipped,
+            omitted=omitted,
+            redundant=plan.redundant,
+            overlap=overlap,
+            layer=dim_layer,
+        )
 
-        if style == "chain":
-            # Each line gets its own linear (rotated) dimension, offset clear of
-            # the geometry along its own perpendicular.
-            for sx, sy, ex, ey in segs:
-                mx = (sx + ex) / 2.0
-                my = (sy + ey) / 2.0
-                dx, dy = ex - sx, ey - sy
-                L = math.hypot(dx, dy) or 1.0
-                nx, ny = -dy / L, dx / L
-                dim = await self.dimension_linear(
-                    sx,
-                    sy,
-                    ex,
-                    ey,
-                    mx + nx * off,
-                    my + ny * off,
-                    rotation=math.degrees(math.atan2(dy, dx)),
-                    layer=dim_layer,
-                )
-                results.append(dim)
+    async def _dimension_auto_existing(self) -> tuple[list[dict], float]:
+        """Every DIMENSION already drawn, bound to the features it measures
+        (``bind_dimension``): ``([{handle, dimtype, refs, points, value}], epsilon)``.
+        One snapshot, read only when the target space holds a DIMENSION."""
+        if not await self.entity_list(type_filter="DIMENSION", limit=1):
+            return [], 1e-9
+        from engineering.understand.snapshot import take_snapshot
+        from engineering.verification.binding import bind_dimension
+        from engineering.verification.measure import default_epsilon
+        from engineering.verification.observe import observe
 
-        elif style == "baseline":
-            sx0, sy0, ex0, ey0 = segs[0]
-            dx, dy = ex0 - sx0, ey0 - sy0
-            L0 = math.hypot(dx, dy) or 1.0
-            ux, uy = dx / L0, dy / L0
-            base_rot = math.degrees(math.atan2(dy, dx))
-            for i, (_sx, _sy, ex, ey) in enumerate(segs):
-                dim = await self.dimension_linear(
-                    sx0,
-                    sy0,
-                    ex,
-                    ey,
-                    sx0 - uy * (off + i * off),
-                    sy0 + ux * (off + i * off),
-                    # Dimension line must run parallel to the (possibly rotated)
-                    # baseline, not horizontal.
-                    rotation=base_rot,
-                    layer=dim_layer,
-                )
-                results.append(dim)
+        snap = await take_snapshot(self)
+        observed = observe(snap, explode_inserts=False)
+        eps = default_epsilon(observed)
+        rows: list[dict] = []
+        for feature in observed.features:
+            if feature.type != "dimension":
+                continue
+            bound = bind_dimension(feature, observed, epsilon=eps)
+            if bound["status"] not in ("bound", "ambiguous"):
+                continue
+            defpoints = dict(feature.geometry)["defpoints"]
+            points = (
+                (tuple(defpoints[1]), tuple(defpoints[2]))
+                if bound["dimtype"] in (0, 1) and defpoints[1] and defpoints[2]
+                else None
+            )
+            rows.append(
+                {
+                    "handle": feature.handle,
+                    "dimtype": bound["dimtype"],
+                    "refs": {h for ref in bound["refs"] for h in ref.handles},
+                    "points": points,
+                    "value": bound["geometric_value"],
+                }
+            )
+        return rows, max(eps, 1e-9)
 
-        else:  # ordinate — stacked X/Y distances; each feature offset so dims don't overlap
-            for i, (sx, sy, ex, ey) in enumerate(segs):
-                rung = off + i * off  # stagger per feature to avoid coincident dims
-                if abs(ex - sx) > 1e-9:
-                    dim = await self.dimension_linear(
-                        sx,
-                        sy,
-                        ex,
-                        sy,
-                        sx + (ex - sx) / 2.0,
-                        max(sy, ey) + rung,
-                        layer=dim_layer,
-                    )
-                    results.append(dim)
-                if abs(ey - sy) > 1e-9:
-                    dim = await self.dimension_linear(
-                        ex,
-                        sy,
-                        ex,
-                        ey,
-                        max(sx, ex) + rung,
-                        (sy + ey) / 2.0,
-                        rotation=90.0,
-                        layer=dim_layer,
-                    )
-                    results.append(dim)
+    async def _dimension_auto_tags(self, handles: set[str]) -> dict[str, dict]:
+        """``{source handle: xdata}``: the ``role="dim"`` feature record (1.8-06)
+        for each source that carries an ``ACADMCP_MECH`` feature tag."""
+        from engineering.mech.xdata import APP_ID, PAYLOAD_VERSION, decode, to_values
 
-        return results
+        out: dict[str, dict] = {}
+        for handle in sorted(handles):
+            raw = await self.entity_get_xdata(handle, APP_ID)
+            values = (raw.get("xdata") or {}).get(APP_ID) or []
+            if not values:
+                continue
+            try:
+                payload = decode(values)
+            except ValueError:
+                continue  # not our payload: the codec refused it, nothing to copy
+            if payload.get("kind") != "feature":
+                continue
+            record = {
+                "v": PAYLOAD_VERSION,
+                "kind": "feature",
+                "part": str(payload.get("part", "")),
+                "feature": str(payload.get("feature", "")),
+                "view": str(payload.get("view", "")),
+                "role": "dim",
+            }
+            out[handle] = {APP_ID: to_values(record)}
+        return out
+
+    async def _dimension_auto_draw(self, dim, layer: str, xdata: dict | None) -> EntityInfo:
+        (x1, y1), (x2, y2) = dim.p1, dim.p2
+        if dim.kind == "linear":
+            return await self.dimension_linear(
+                x1,
+                y1,
+                x2,
+                y2,
+                dim.location[0],
+                dim.location[1],
+                rotation=dim.rotation,
+                layer=layer,
+                xdata=xdata,
+            )
+        if dim.kind == "aligned":
+            return await self.dimension_aligned(
+                x1, y1, x2, y2, dim.location[0], dim.location[1], layer=layer, xdata=xdata
+            )
+        if dim.kind == "diameter":
+            return await self.dimension_diameter(
+                x1,
+                y1,
+                x2,
+                y2,
+                leader_length=dim.leader,
+                layer=layer,
+                text_override=dim.text_override,
+                xdata=xdata,
+            )
+        return await self.dimension_radius(
+            x1, y1, x2, y2, leader_length=dim.leader, layer=layer, xdata=xdata
+        )
+
+    async def _dimension_auto_overlap(self, handles: list[str]) -> dict:
+        """The ``dim_overlap`` focus run on what this call drew: one snapshot, the
+        issues that name a new dimension. A read that fails says so."""
+        if not handles:
+            return {"checked": True, "issues": []}
+        from backends.quarantine import DOCUMENT_REFUSALS
+        from engineering.critique import _dim_overlap_issues
+        from engineering.understand.snapshot import take_snapshot
+
+        try:
+            snap = await take_snapshot(self)
+        except DOCUMENT_REFUSALS:
+            raise
+        except Exception as exc:
+            return {
+                "checked": False,
+                "reason": f"{type(exc).__name__}: {exc}"[:200],
+                "issues": [],
+            }
+        mine = {str(h).upper() for h in handles}
+        issues = [
+            {"handles": list(issue.handles), "message": issue.message}
+            for issue in _dim_overlap_issues(snap.records)
+            if mine & {str(h).upper() for h in issue.handles}
+        ]
+        return {"checked": True, "issues": issues}
 
     async def entity_select_smart(
         self,

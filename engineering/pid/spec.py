@@ -5,15 +5,35 @@ from __future__ import annotations
 import copy
 import logging
 import math
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, get_args
 
 import anyio
 
-from .critique import PID_FOCUSES, issues_for
-from .drawlines import draw_line
+import config
+from engineering.changes.preview import (
+    RevisionWatch,
+    check_preconditions,
+    make_preview,
+    parse_preconditions,
+)
+from engineering.plan_spec import LayerSetId, SheetSize
+from engineering.validation import SpecError, finite, non_negative, positive, within_budget
+
+from .critique import PID_FOCUSES, issues_for, strip_geometry
+from .drawlines import (
+    DEFAULT_CLEARANCE,
+    draw_line,
+    end_symbols,
+    line_obstacles,
+    obstacle_rows,
+    plan_route,
+    scan_sheet,
+    symbol_tag,
+)
 from .graph import build_graph
-from .insert import place_symbol
-from .lines import AXIS, LINE_CLASSES, aim_points, count_crossings, route, snap_axis
+from .insert import FAIL_POSITIONS, place_symbol
+from .lines import AXIS, LINE_CLASSES, aim_points, count_crossings, snap_axis
+from .router import NoRouteError, Obstacle, RoutingError, obstacle_hits
 from .symbols import resolve, transform_port
 
 if TYPE_CHECKING:
@@ -124,6 +144,16 @@ _ITEM_OPTIONS = {
         "number",
     },
 }
+_SHEET_KEYS = ("layer_set", "sheet_size", "scale", "intent", "routing")
+#: ``sheet.routing``: how a line without its own ``route`` is routed (1.8-20).
+#: ``auto`` (the default, unchanged geometry) or ``avoid`` (around every symbol).
+SHEET_ROUTINGS = ("auto", "avoid")
+_LAYER_SETS = get_args(LayerSetId)
+_SHEET_SIZES = get_args(SheetSize)
+#: Optional item keys that are text when present (``None`` = absent).
+_ITEM_TEXT = ("tag", "desc", "link", "actuator", "shape", "type", "location", "number")
+#: Optional line keys that are text when present.
+_LINE_TEXT = ("number", "size", "service", "spec", "insulation")
 _LINE_KEYS = {
     "from",
     "to",
@@ -140,25 +170,66 @@ _LINE_KEYS = {
 }
 
 
-def _num(value, where: str) -> float:
-    """A finite number, or a ``ValueError`` naming the path.
+def _text(value, where: str) -> None:
+    """An optional text value: a string, or absent (``None``)."""
+    if value is not None and not isinstance(value, str):
+        raise SpecError(f"{where}: expected text, got {type(value).__name__}")
 
-    ``float("nan")`` used to pass and be placed as an INSERT at ``[nan, 0]``;
-    the transaction committed and ``build_graph`` then crashed on the drawing
-    with no path in its message. Only in-process callers can deliver a
-    non-finite (the MCP pipeline coerces them first), but ``run_spec`` is a
-    public interface and its docstring promises nothing malformed reaches
-    the drawing.
+
+def _validate_sheet(sheet: dict) -> None:
+    """The ``sheet`` block: known keys, a known layer set and sheet size, a scale.
+
+    It was not checked at all: an unknown layer set or sheet size reached
+    ``drawing_plan`` and ``scale: "abc"`` died in ``float()`` inside the real
+    run, after validation had approved it (backlog W4-T17-10).
     """
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        raise ValueError(f"{where} must be a number")
+    extra = sorted(set(sheet) - set(_SHEET_KEYS))
+    if extra:
+        raise SpecError(
+            f"sheet: unknown key(s) {', '.join(extra)}; keys are {', '.join(_SHEET_KEYS)}"
+        )
+    if "layer_set" in sheet and sheet["layer_set"] not in _LAYER_SETS:
+        raise SpecError(
+            f"sheet.layer_set: {sheet['layer_set']!r} is not a layer set; "
+            f"layer sets are {', '.join(_LAYER_SETS)}"
+        )
+    if "sheet_size" in sheet and sheet["sheet_size"] not in _SHEET_SIZES:
+        raise SpecError(
+            f"sheet.sheet_size: {sheet['sheet_size']!r} is not a sheet size; "
+            f"sizes are {', '.join(_SHEET_SIZES)}"
+        )
+    if "scale" in sheet:
+        sheet["scale"] = positive(sheet["scale"], "sheet.scale")
+    _text(sheet.get("intent"), "sheet.intent")
+    if "routing" in sheet and sheet["routing"] not in SHEET_ROUTINGS:
+        raise SpecError(
+            f"sheet.routing: {sheet['routing']!r} is not a routing; "
+            f"routings are {', '.join(SHEET_ROUTINGS)}"
+        )
+
+
+def _validate_item_options(section: str, item: dict, where: str) -> None:
+    """What ``place_symbol`` would refuse, refused here so the dry run agrees.
+
+    The dry run never called ``place_symbol``, so ``scale: -1`` or a ``fail``
+    on a valve without an actuator were approved and then refused by the real
+    run, half way through the sheet (backlog W4-T17-07).
+    """
+    for key in _ITEM_TEXT:
+        _text(item.get(key), f"{where}.{key}")
     try:
-        number = float(value)
-    except OverflowError as exc:  # a 400-digit int is a number but not a float
-        raise ValueError(f"{where} must be a finite number") from exc
-    if not math.isfinite(number):
-        raise ValueError(f"{where} must be a finite number")
-    return number
+        symbol = _spec_for(section, item)
+    except ValueError as exc:
+        raise SpecError(f"{where}: {exc}") from exc
+    tags = {att["tag"] for att in symbol.attdefs}
+    fail = item.get("fail")
+    if fail is not None:
+        if not isinstance(fail, str) or fail.upper() not in FAIL_POSITIONS:
+            raise SpecError(f"{where}.fail: must be one of FO, FC, FL (or empty), got {fail!r}")
+        if "FAIL" not in tags:
+            raise SpecError(f"{where}.fail: {item.get('symbol')} has no actuator to fail")
+    if item.get("link") is not None and "LINK" not in tags:
+        raise SpecError(f"{where}.link: only an off-page connector carries a link")
 
 
 def _ref(value, where: str, ids: set[str]) -> tuple[str, str | None]:
@@ -190,11 +261,14 @@ def validate_spec(spec: dict) -> dict:
     out = {key: copy.deepcopy(spec.get(key) or ([] if key != "sheet" else {})) for key in _TOP_KEYS}
     if not isinstance(out["sheet"], dict):
         raise ValueError("sheet must be an object")
+    _validate_sheet(out["sheet"])
+    budget = config.settings.max_spec_items
     ids: set[str] = set()
     for section in _SECTIONS:
         items = out[section]
         if not isinstance(items, list):
             raise ValueError(f"{section} must be a list")
+        within_budget(len(items), budget, section, "MAX_SPEC_ITEMS")
         for i, item in enumerate(items):
             where = f"{section}[{i}]"
             if not isinstance(item, dict):
@@ -202,6 +276,11 @@ def validate_spec(spec: dict) -> dict:
             item_id = item.get("id")
             if not isinstance(item_id, str) or not item_id:
                 raise ValueError(f"{where}.id must be a non-empty string")
+            if "." in item_id:
+                raise SpecError(
+                    f"{where}.id: {item_id!r} contains '.', which separates an id from its "
+                    "port in line references"
+                )
             if item_id in ids:
                 raise ValueError(f"{where}.id {item_id!r} is repeated")
             ids.add(item_id)
@@ -211,10 +290,11 @@ def validate_spec(spec: dict) -> dict:
             for key in ("x", "y"):
                 if key not in item:
                     raise ValueError(f"{where}.{key} is required")
-                item[key] = _num(item[key], f"{where}.{key}")
-            for key in ("rotation", "scale"):
-                if key in item:
-                    item[key] = _num(item[key], f"{where}.{key}")
+                item[key] = finite(item[key], f"{where}.{key}")
+            if "rotation" in item:
+                item["rotation"] = finite(item["rotation"], f"{where}.rotation")
+            if "scale" in item:
+                item["scale"] = positive(item["scale"], f"{where}.scale")
             if section in ("equipment", "valves") and not isinstance(item.get("symbol"), str):
                 raise ValueError(f"{where}.symbol is required")
             if section == "connectors":
@@ -225,9 +305,11 @@ def validate_spec(spec: dict) -> dict:
                     raise ValueError(f"{where}: an 'out' connector carries exactly 'from'")
                 if item["direction"] == "in" and (not has_to or has_from):
                     raise ValueError(f"{where}: an 'in' connector carries exactly 'to'")
+            _validate_item_options(section, item, where)
     lines = out["lines"]
     if not isinstance(lines, list):
         raise ValueError("lines must be a list")
+    within_budget(len(lines), budget, "lines", "MAX_SPEC_ITEMS")
     for i, line in enumerate(lines):
         where = f"lines[{i}]"
         if not isinstance(line, dict):
@@ -241,7 +323,20 @@ def validate_spec(spec: dict) -> dict:
             _ref(line[key], f"{where}.{key}", ids)
         line["class"] = _line_class(line, where)
         if "stub" in line:
-            line["stub"] = _num(line["stub"], f"{where}.stub")
+            line["stub"] = non_negative(line["stub"], f"{where}.stub")
+        for key in _LINE_TEXT:
+            _text(line.get(key), f"{where}.{key}")
+        # `arrow: "no"` was truthy and drew an arrow (backlog W4-T17-11).
+        if line.get("arrow") is not None and not isinstance(line["arrow"], bool):
+            raise SpecError(f"{where}.arrow: expected true, false or null, got {line['arrow']!r}")
+        if "label" in line and not isinstance(line["label"], bool):
+            raise SpecError(f"{where}.label: expected true or false, got {line['label']!r}")
+        route_mode = line.get("route", "auto")
+        if not isinstance(route_mode, (list, tuple)) and route_mode not in ("auto", "direct"):
+            raise SpecError(
+                f"{where}.route: must be 'auto', 'direct' or a list of waypoints, "
+                f"got {route_mode!r}"
+            )
     for i, conn in enumerate(out["connectors"]):
         key = "from" if conn["direction"] == "out" else "to"
         _ref(conn[key], f"connectors[{i}].{key}", ids)
@@ -280,8 +375,63 @@ def _all_lines(norm: dict) -> list[tuple[str, dict]]:
     return [(f"lines[{i}]", line) for i, line in enumerate(norm["lines"])] + _connector_lines(norm)
 
 
-def _plan_lines(norm: dict) -> list[dict]:
-    """Route every line in memory from catalogue ports — the dry run."""
+def _line_mode(line: dict, routing: str):
+    """A line's own ``route`` wins; without one the sheet's routing applies."""
+    if "route" in line:
+        return line["route"]
+    return "avoid" if routing == "avoid" else "auto"
+
+
+def _item_box(section: str, item: dict) -> tuple[float, float, float, float]:
+    """The item's catalogue box (``SymbolSpec.bbox``) placed at its insertion
+    point, rotation and scale, as the axis-aligned box of its four corners."""
+    x0, y0, x1, y1 = _spec_for(section, item).bbox
+    angle = math.radians(float(item.get("rotation", 0.0)))
+    cos_a, sin_a = math.cos(angle), math.sin(angle)
+    scale = float(item.get("scale", 1.0))
+    xs, ys = [], []
+    for px, py in ((x0, y0), (x1, y0), (x1, y1), (x0, y1)):
+        xs.append(item["x"] + scale * (px * cos_a - py * sin_a))
+        ys.append(item["y"] + scale * (px * sin_a + py * cos_a))
+    return (min(xs), min(ys), max(xs), max(ys))
+
+
+def _spec_obstacles(norm: dict, handles: dict | None = None) -> list[Obstacle]:
+    """Every spec item as a routing obstacle: its catalogue box, its id, its
+    tag and - once placed - its handle. The dry run and the apply route
+    around these same boxes, so their vertices agree (1.8-20)."""
+    out = []
+    for section in _SECTIONS:
+        for item in norm[section]:
+            ref = {
+                "handle": (handles or {}).get(item["id"]),
+                "id": item["id"],
+                "tag": item.get("tag"),
+            }
+            out.append(Obstacle(_item_box(section, item), ref))
+    return out
+
+
+async def _sheet_state(backend: AutoCADBackend) -> tuple[list[dict], list[Obstacle]]:
+    """The P&ID lines and catalogue symbols already on the current layout."""
+    lines, symbols = await scan_sheet(backend)
+    return lines, [Obstacle(tuple(s["box"]), {"handle": s["handle"]}) for s in symbols]
+
+
+def _plan_lines(
+    norm: dict, drawn: list[dict] | None = None, sheet_symbols: list[Obstacle] | None = None
+) -> list[dict]:
+    """Route every line in memory from catalogue ports — the dry run.
+
+    ``drawn`` are the P&ID lines already on the layout (crossings are counted
+    against them and the spec's earlier lines, ``CROSSINGS_SCOPE``) and
+    ``sheet_symbols`` the symbols already there; both, with the spec's own
+    catalogue boxes, are what an ``avoid`` route keeps clear of and what
+    ``obstacle_hits`` names - through ``drawlines.plan_route``, the function
+    the apply calls."""
+    drawn = list(drawn or [])
+    obstacles = list(sheet_symbols or []) + _spec_obstacles(norm)
+    routing = norm["sheet"].get("routing", "auto")
     placed: dict[str, dict] = {}
     for section in _SECTIONS:
         for i, item in enumerate(norm[section]):
@@ -320,28 +470,138 @@ def _plan_lines(norm: dict) -> list[dict]:
 
     planned: list[dict] = []
     for index, (where, line) in enumerate(_all_lines(norm)):
+        mode = _line_mode(line, routing)
+        ends = (line["from"].partition(".")[0], line["to"].partition(".")[0])
+        existing = drawn + [{"vertices": p["vertices"], "bulges": []} for p in planned]
         try:
             start, end = endpoint(line["from"]), endpoint(line["to"])
-            mode = line.get("route", "auto")
             s_aim, e_aim = aim_points((start["x"], start["y"]), (end["x"], end["y"]), mode)
             s, sd = anchor(start, s_aim)
             e, ed = anchor(end, e_aim)
-            vertices = route(s, sd, e, ed, stub=float(line.get("stub", 5.0)), mode=mode)
+            around = line_obstacles(obstacles, ends, (s, e), DEFAULT_CLEARANCE)
+            vertices, summary = plan_route(
+                s,
+                sd,
+                e,
+                ed,
+                mode,
+                float(line.get("stub", 5.0)),
+                around,
+                existing,
+                DEFAULT_CLEARANCE,
+                "refuse",
+                end_symbols(obstacles, ends),
+            )
+        except RoutingError as exc:
+            # ``from None`` keeps the path in the served message, which is
+            # the innermost one on the cause chain.
+            raise exc.prefixed(where) from None
         except ValueError as exc:
             raise ValueError(f"{where}: {exc}") from exc
-        crossings = count_crossings(vertices, [p["vertices"] for p in planned])
-        planned.append(
-            {
-                "index": index,
-                "where": where,
-                "from": line["from"],
-                "to": line["to"],
-                "class": line["class"],
-                "vertices": [[x, y] for x, y in vertices],
-                "crossings": crossings,
-            }
+        crossings = count_crossings(
+            vertices,
+            [ln["vertices"] for ln in existing],
+            bulges=[ln.get("bulges") or [] for ln in existing],
         )
+        row = {
+            "index": index,
+            "where": where,
+            "from": line["from"],
+            "to": line["to"],
+            "class": line["class"],
+            "route": mode if isinstance(mode, str) else "waypoints",
+            "vertices": [[x, y] for x, y in vertices],
+            "crossings": crossings,
+            "obstacle_hits": [
+                {
+                    "handle": r.get("handle"),
+                    "tag": r.get("tag"),
+                    **({"id": r["id"]} if "id" in r else {}),
+                }
+                for r in obstacle_hits(vertices, around)
+            ],
+        }
+        if summary is not None:
+            row["routing"] = summary
+        planned.append(row)
     return planned
+
+
+async def _plan(backend: AutoCADBackend, norm: dict) -> list[dict]:
+    """``_plan_lines`` against what is on the layout now; a drawn symbol a
+    route names gets its tag read from the drawing."""
+    drawn, symbols = await _sheet_state(backend)
+    try:
+        planned = _plan_lines(norm, drawn, symbols)
+    except NoRouteError as exc:
+        named = exc.relabel(await obstacle_rows(backend, exc.obstacles))
+        raise (named.prefixed(exc.where) if exc.where else named) from None
+    for row in planned:
+        for hit in row["obstacle_hits"]:
+            if "id" not in hit and hit.get("handle"):
+                hit["tag"] = await symbol_tag(backend, hit["handle"])
+    return planned
+
+
+#: What ``crossings`` counts, on the dry run and the real run alike: each
+#: line against the spec's own earlier lines and every P&ID line already on the
+#: current layout (``existing_pid_lines``) - the scope ``draw_line`` counts in.
+#: The dry run counted the spec's lines only and did not say so (backlog
+#: W4-T17-08), so its total disagreed with the real run on any sheet that
+#: already carried a line.
+CROSSINGS_SCOPE = "spec_lines+current_space_pid_lines"
+
+
+def routing_region(norm: dict, planned: list[dict]) -> tuple[float, float, float, float] | None:
+    """The WCS box a spec draws in: every item's catalogue box (``SymbolSpec.bbox``)
+    placed at its insertion point, rotation and scale, and every planned line
+    vertex. None for a spec with neither. ``pid_from_spec``'s region
+    precondition fingerprints what lies in it."""
+    xs: list[float] = []
+    ys: list[float] = []
+    for section in _SECTIONS:
+        for item in norm[section]:
+            x0, y0, x1, y1 = _item_box(section, item)
+            xs.extend((x0, x1))
+            ys.extend((y0, y1))
+    for line in planned:
+        for vx, vy in line["vertices"]:
+            xs.append(float(vx))
+            ys.append(float(vy))
+    if not xs:
+        return None
+    return (min(xs), min(ys), max(xs), max(ys))
+
+
+def _flat_hits(planned: list[dict]) -> list[dict]:
+    """Every planned line's ``obstacle_hits``, each row naming its line."""
+    return [{"where": p["where"], **hit} for p in planned for hit in p["obstacle_hits"]]
+
+
+def _planned_rows(norm: dict, planned: list[dict]) -> list[dict]:
+    """The preview's planned edits: one row per item placed, one per line drawn."""
+    rows = [
+        {"where": f"{section}[{i}]", "id": item["id"]}
+        for section in _SECTIONS
+        for i, item in enumerate(norm[section])
+    ]
+    rows.extend(
+        {"where": line["where"], "from": line["from"], "to": line["to"], "class": line["class"]}
+        for line in planned
+    )
+    return rows
+
+
+def _match_region_rows(preconditions, region) -> None:
+    """A region precondition must name this spec's routing region: one taken
+    from another spec's preview would vouch for the wrong part of the sheet."""
+    for index, row in enumerate(parse_preconditions(preconditions)):
+        if "region" in row and (region is None or tuple(row["region"]) != tuple(region)):
+            raise SpecError(
+                f"preconditions[{index}].region: {row['region']} is not this spec's routing "
+                f"region {None if region is None else list(region)}; take the dry run of "
+                "this spec and apply its preview"
+            )
 
 
 async def _place(backend: AutoCADBackend, section: str, item: dict) -> dict:
@@ -380,21 +640,59 @@ async def _place(backend: AutoCADBackend, section: str, item: dict) -> dict:
     )
 
 
-async def run_spec(backend: AutoCADBackend, spec: dict, dry_run: bool = False) -> dict:
+async def run_spec(
+    backend: AutoCADBackend,
+    spec: dict,
+    dry_run: bool = False,
+    *,
+    expected_revision: int | None = None,
+    preconditions: list[dict] | None = None,
+) -> dict:
     """Validate, then place every item and draw every line inside one transaction.
 
-    ``dry_run`` routes from catalogue ports in memory and touches nothing.
+    ``dry_run`` routes from catalogue ports in memory and changes nothing; it
+    reads the P&ID lines already on the current layout (``crossings_scope``)
+    and returns a ChangePreview whose precondition is the fingerprint of the
+    routing region (``routing_region``). The real run given
+    ``expected_revision`` and/or ``preconditions`` (that preview) checks them
+    before anything is planned or placed and raises ``StaleRevisionError``
+    (kind ``stale_revision``) with nothing drawn when the document moved; its
+    result then carries ``revision``, the RevisionWatch report.
     """
     norm = validate_spec(spec)
+    routing = norm["sheet"].get("routing", "auto")
     if dry_run:
-        planned = _plan_lines(norm)
+        planned = await _plan(backend, norm)
+        region = routing_region(norm, planned)
+        preview = await make_preview(backend, region=region, planned=_planned_rows(norm, planned))
         return {
             "dry_run": True,
             "items": sum(len(norm[s]) for s in _SECTIONS),
             "lines": planned,
             "crossings_total": sum(p["crossings"] for p in planned),
+            "crossings_scope": CROSSINGS_SCOPE,
+            "routing": routing,
+            "obstacle_hits": _flat_hits(planned),
+            "region": None if region is None else list(region),
+            "preview": preview.to_dict(),
         }
     sheet = norm["sheet"]
+    # Refused before drawing_plan writes anything: ezdxf would nest the
+    # transaction and COM refuses it - after the plan was already set
+    # (backlog W4-T17-09).
+    status = await backend.system_status()
+    if status.get("transaction_depth") or status.get("transaction_active"):
+        raise SpecError(
+            "pid_from_spec: a transaction is already open; nothing was drawn. Close it with "
+            "transaction_commit or transaction_rollback and retry."
+        )
+    watch: RevisionWatch | None = None
+    if expected_revision is not None or preconditions is not None:
+        _match_region_rows(preconditions, routing_region(norm, await _plan(backend, norm)))
+        await check_preconditions(
+            backend, expected_revision=expected_revision, preconditions=preconditions
+        )
+        watch = await RevisionWatch.begin(backend)
     if backend.get_plan_spec() is None:
         await backend.drawing_plan(
             sheet.get("intent", "P&ID"),
@@ -407,13 +705,19 @@ async def run_spec(backend: AutoCADBackend, spec: dict, dry_run: bool = False) -
         raise RuntimeError(f"pid_from_spec: could not open a transaction: {begun}")
     handles: dict[str, str] = {}
     crossings_total = 0
+    hits: list[dict] = []
+    label_hits: list[dict] = []
     try:
         for section in _SECTIONS:
             for i, item in enumerate(norm[section]):
+                if watch is not None:
+                    await watch.before(f"{section}[{i}]")
                 try:
                     placed = await _place(backend, section, item)
                 except ValueError as exc:
                     raise ValueError(f"{section}[{i}]: {exc}") from exc
+                if watch is not None:
+                    await watch.after()
                 handles[item["id"]] = placed["handle"]
 
         def ref(value: str) -> dict:
@@ -422,14 +726,21 @@ async def run_spec(backend: AutoCADBackend, spec: dict, dry_run: bool = False) -
                 return {"handle": handles[item_id], "port": port}
             return {"handle": handles[item_id]}
 
+        # The spec's own symbols as the dry run saw them - catalogue boxes, by
+        # handle in place of their drawn boxes - beside every other symbol
+        # draw_line reads from the layout: the dry run's obstacles exactly, so
+        # an applied route is its preview's (1.8-20).
+        obstacles = _spec_obstacles(norm, handles)
         for where, line in _all_lines(norm):
+            if watch is not None:
+                await watch.before(where)
             try:
                 drawn = await draw_line(
                     backend,
                     ref(line["from"]),
                     ref(line["to"]),
                     line["class"],
-                    line.get("route", "auto"),
+                    _line_mode(line, routing),
                     float(line.get("stub", 5.0)),
                     line.get("number"),
                     line.get("size"),
@@ -439,10 +750,18 @@ async def run_spec(backend: AutoCADBackend, spec: dict, dry_run: bool = False) -
                     None,
                     bool(line.get("label", True)),
                     line.get("arrow"),
+                    clearance=DEFAULT_CLEARANCE,
+                    obstacles=obstacles,
                 )
+            except RoutingError as exc:
+                raise exc.prefixed(where) from None
             except ValueError as exc:
                 raise ValueError(f"{where}: {exc}") from exc
+            if watch is not None:
+                await watch.after()
             crossings_total += drawn["crossings"]
+            hits.extend({"where": where, **hit} for hit in drawn["obstacle_hits"])
+            label_hits.extend({"where": where, **hit} for hit in drawn["label_hits"])
     except BaseException as exc:
         # ``Exception`` alone let a client cancellation (``CancelledError`` is
         # a ``BaseException``) leave the placed symbols in the drawing inside
@@ -486,11 +805,20 @@ async def run_spec(backend: AutoCADBackend, spec: dict, dry_run: bool = False) -
                 )
         raise
     await backend.transaction_commit()
-    graph = await build_graph(backend)
+    # Geometry for pid_line_through_symbol (boxes and vertices), then dropped:
+    # the graph the caller reads keeps its 1.7 shape.
+    graph = await build_graph(backend, include_geometry=True, include_boxes=True)
     critique = [issue.to_dict() for focus in PID_FOCUSES for issue in issues_for(focus, graph)]
-    return {
+    result = {
         "handles": handles,
-        "graph": graph,
+        "graph": strip_geometry(graph),
         "critique": critique,
         "crossings_total": crossings_total,
+        "crossings_scope": CROSSINGS_SCOPE,
+        "routing": routing,
+        "obstacle_hits": hits,
+        "label_hits": label_hits,
     }
+    if watch is not None:
+        result["revision"] = watch.report()
+    return result

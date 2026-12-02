@@ -16,13 +16,26 @@ import json
 
 import pytest
 from fastmcp import Client
+from fastmcp.exceptions import ToolError
 from fastmcp.server.transforms.search import BM25SearchTransform
 from fastmcp.server.transforms.search.base import serialize_tools_for_output_json
 
 import config
 import server
-from discovery.serialize import serialize_search_results
-from discovery.transform import CadSearchTransform, tool_risk
+from discovery.aliases import aliases_for
+from discovery.descriptions import DETAILS_POINTER, full_description
+from discovery.serialize import (
+    PIN_PARAM_CHARS,
+    PIN_POINTER,
+    docstring_examples,
+    serialize_search_results,
+)
+from discovery.transform import (
+    DEFAULT_PINNED,
+    MAX_DESCRIBE_NAMES,
+    CadSearchTransform,
+    tool_risk,
+)
 from tests.data.discovery_golden import ALL_CASES, HOLDOUT_CASES, TUNING_CASES
 
 pytestmark = pytest.mark.asyncio
@@ -167,15 +180,15 @@ async def test_stock_bm25_answers_a_counting_question_with_destructive_tools(sto
     """Guard the guard: the destructive-hit problem is measured, not assumed.
 
     This asserted the top hit was ``entity_delete_many`` until
-    ``analysis_measure_entity`` was added and displaced it to second. The
-    ranking order is incidental; what the risk ceiling exists to prevent is a
-    read-only question being answered with tools that destroy geometry, and that
-    is still exactly what stock BM25 does here.
+    ``analysis_measure_entity`` was added and displaced it to second, and that
+    it was still among the hits until 1.8.0's ``entity_modify_where`` (1.8-12)
+    took its slot. The ranking order and the name are incidental; what the risk
+    ceiling exists to prevent is a read-only question being answered with tools
+    that destroy geometry, and that is still exactly what stock BM25 does here.
     """
     hits = await stock._search(catalog, COUNTING_QUERY)
     risky = [t.name for t in hits if tool_risk(t) == "destructive"]
     assert risky, f"expected destructive hits among {_names(hits)}"
-    assert "entity_delete_many" in risky
 
 
 @pytest.mark.parametrize(
@@ -184,6 +197,12 @@ async def test_stock_bm25_answers_a_counting_question_with_destructive_tools(sto
         ("drawing_info", "read"),
         ("analysis_entity_stats", "read"),
         ("entity_create_line", "write"),
+        # 1.7.0 B03: the P&ID lists write a CSV when given `csv_path`, so a
+        # `risk="read"` search no longer offers them.
+        ("pid_instrument_index", "write"),
+        ("pid_line_list", "write"),
+        ("pid_equipment_list", "write"),
+        ("pid_graph", "read"),
         ("entity_delete_many", "destructive"),
         ("layer_delete", "destructive"),
         ("transaction_rollback", "destructive"),
@@ -214,9 +233,17 @@ async def test_the_filter_frees_slots_rather_than_shrinking_the_answer(transform
     assert set(_names(filtered.hits)) - set(_names(unfiltered.hits))
 
 
+def _destructive_hits(transform, catalog, query: str) -> list[str]:
+    """The destructive tools the unfiltered top-5 surfaces for ``query``."""
+    unfiltered = transform.rank(catalog, query, limit=5)
+    return [t.name for t in unfiltered.hits if tool_risk(t) == "destructive"]
+
+
 async def test_the_filter_records_exactly_what_it_hid(transform, catalog):
+    destructive = _destructive_hits(transform, catalog, COUNTING_QUERY)
+    assert destructive, "the counting query must still surface a destructive tool unfiltered"
     outcome = transform.rank(catalog, COUNTING_QUERY, limit=5, risk="read")
-    assert "entity_delete_many" in _names(outcome.hidden)
+    assert set(destructive) <= set(_names(outcome.hidden))
     # Only tools the caller would otherwise have seen — not the whole catalog.
     assert len(outcome.hidden) <= 5
 
@@ -252,7 +279,8 @@ async def test_the_payload_says_when_the_risk_filter_removed_hits(transform, cat
     payload = await _search_payload(transform, catalog, COUNTING_QUERY, risk="read")
     notice = [line for line in payload.splitlines() if line.startswith("Risk filter:")]
     assert len(notice) == 1
-    assert "entity_delete_many" in notice[0]
+    for name in _destructive_hits(transform, catalog, COUNTING_QUERY):
+        assert name in notice[0]
     assert 'risk="any"' in notice[0]
 
 
@@ -276,7 +304,8 @@ async def test_a_structured_serializer_gets_the_notice_as_a_sibling_key(catalog)
     structured = CadSearchTransform(search_result_serializer=serialize_tools_for_output_json)
     payload = await _search_payload(structured, catalog, COUNTING_QUERY, risk="read")
     assert isinstance(payload["results"], list)
-    assert "entity_delete_many" in payload["notice"]
+    for name in _destructive_hits(structured, catalog, COUNTING_QUERY):
+        assert name in payload["notice"]
 
 
 async def test_a_structured_serializer_returns_bare_results_when_nothing_was_hidden(catalog):
@@ -436,7 +465,7 @@ async def test_the_serializer_is_far_smaller_than_stock_json(transform, catalog)
 
 TOP_K = 3
 
-# Measured on the tuning set with the scorer frozen: top-1 83/92 (90.2%),
+# Measured on the tuning set with the scorer frozen: top-1 82/92 (89.1%),
 # top-3 92/92 (100%). The bars sit below those, not on them.
 TUNING_TOP1_BAR = 0.85
 TUNING_TOP3_BAR = 0.94
@@ -558,12 +587,20 @@ async def test_a_counting_question_never_answers_with_a_destructive_tool(transfo
 
 
 async def test_the_risk_ceiling_is_what_removes_the_delete_tool(transform, catalog):
-    """Not the ranking — the ranking still surfaces it, and says that it did."""
+    """Not the ranking — the ranking still surfaces it, and says that it did.
+
+    Which destructive tool the corpus ranks for a counting question moves with
+    the catalog (``entity_delete_many`` until 1.8.0, ``entity_modify_where``
+    since 1.8-12); the property is that the ceiling, not the ranking, removes
+    it and that the notice names it.
+    """
     query = "how many entities are on the GEOMETRY layer"
-    assert "entity_delete_many" in _names(transform.rank(catalog, query, limit=5).hits)
+    destructive = _destructive_hits(transform, catalog, query)
+    assert destructive
     filtered = transform.rank(catalog, query, limit=5, risk="read")
-    assert "entity_delete_many" not in _names(filtered.hits)
-    assert "entity_delete_many" in filtered.notice()
+    assert not set(destructive) & set(_names(filtered.hits))
+    for name in destructive:
+        assert name in filtered.notice()
 
 
 # ── DISCOVERY_MODE ──────────────────────────────────────────────────────────
@@ -571,15 +608,20 @@ async def test_the_risk_ceiling_is_what_removes_the_delete_tool(transform, catal
 
 @pytest.fixture(autouse=True)
 def _restore_discovery_mode():
-    """Attaching a transform mutates the shared server; always put it back."""
+    """Attaching a transform mutates the shared server; always put back the
+    configured mode (search since 1.8.0), never a hard-coded one."""
     yield
-    server._apply_discovery_mode("off")
+    server._apply_discovery_mode()
 
 
-async def test_discovery_is_off_by_default(monkeypatch):
-    """v1.5.0 ships the flag, not the switch: turning it on is a wire-level
-    breaking change for every connected client and needs its own migration."""
+async def test_discovery_is_search_by_default(monkeypatch):
+    """v1.5.0 shipped the flag, 1.8.0 the switch (plan 1.8-11 (d), section 7-2):
+    a hidden tool stays directly callable (spike S1) and the v8 matrix passed
+    31/31 through call_tool, so the default flipped. DISCOVERY_MODE=off is the
+    full 1.7.0 catalog."""
     monkeypatch.delenv("DISCOVERY_MODE", raising=False)
+    assert config.Settings().discovery_mode == "search"
+    monkeypatch.setenv("DISCOVERY_MODE", "off")
     assert config.Settings().discovery_mode == "off"
 
 
@@ -596,11 +638,161 @@ async def test_off_leaves_the_whole_catalog_on_the_wire():
     assert "search_tools" not in names
 
 
-async def test_search_replaces_the_catalog_with_the_two_synthetic_tools():
+async def test_search_replaces_the_catalog_with_the_three_synthetic_tools(monkeypatch):
+    monkeypatch.setattr(config.settings, "discovery_pinned", ())
     server._apply_discovery_mode("search")
     async with Client(server.mcp) as client:
         names = {tool.name for tool in await client.list_tools()}
-    assert names == {"search_tools", "call_tool"}
+    assert names == {"search_tools", "call_tool", "describe_tool"}
+
+
+async def test_search_lists_the_default_pins_beside_the_synthetic_tools():
+    """1.8-11: DISCOVERY_PINNED (default cad_batch, drawing_info, entity_list)."""
+    assert config.Settings().discovery_pinned == DEFAULT_PINNED
+    server._apply_discovery_mode("search")
+    async with Client(server.mcp) as client:
+        names = [tool.name for tool in await client.list_tools()]
+    assert set(names) == {*DEFAULT_PINNED, "search_tools", "call_tool", "describe_tool"}
+
+
+async def test_the_default_pins_cannot_lower_the_golden_hit_rate():
+    """A pinned tool is left out of search results (it is listed already), so a
+    golden case expecting one would read as a miss in search mode: none does."""
+    expected = {case.expect for case in ALL_CASES}
+    assert not (expected & set(DEFAULT_PINNED)), expected & set(DEFAULT_PINNED)
+
+
+async def test_a_misspelt_pin_is_warned_about_once_tools_exist(monkeypatch, caplog):
+    monkeypatch.setattr(config.settings, "discovery_pinned", ("cad_batch", "cad_bacth"))
+    server._apply_discovery_mode("search")
+    with caplog.at_level("WARNING"):
+        assert server._warn_unknown_pins() == ["cad_bacth"]
+    assert "DISCOVERY_PINNED names no registered tool: cad_bacth" in caplog.text
+    server._apply_discovery_mode("off")
+    assert server._warn_unknown_pins() == [], "nothing is pinned in off mode"
+
+
+async def test_the_pinned_env_var_is_a_comma_list_and_may_be_empty(monkeypatch):
+    monkeypatch.setenv("DISCOVERY_PINNED", " cad_batch , layer_list,cad_batch ")
+    assert config.Settings().discovery_pinned == ("cad_batch", "layer_list")
+    monkeypatch.setenv("DISCOVERY_PINNED", "")
+    assert config.Settings().discovery_pinned == ()
+
+
+async def test_a_pinned_card_keeps_the_schema_a_call_is_validated_against():
+    """Shorter prose, never a different contract: every property, type, enum,
+    default and bound survives; only over-long descriptions are cut."""
+    server._apply_discovery_mode("off")
+    async with Client(server.mcp) as client:
+        full = {tool.name: tool for tool in await client.list_tools()}
+    server._apply_discovery_mode("search")
+    async with Client(server.mcp) as client:
+        listed = {tool.name: tool for tool in await client.list_tools()}
+
+    def without_descriptions(schema):
+        if isinstance(schema, dict):
+            return {k: without_descriptions(v) for k, v in schema.items() if k != "description"}
+        if isinstance(schema, list):
+            return [without_descriptions(v) for v in schema]
+        return schema
+
+    for name in DEFAULT_PINNED:
+        card, tool = listed[name], full[name]
+        assert without_descriptions(card.inputSchema) == without_descriptions(tool.inputSchema)
+        assert card.outputSchema == tool.outputSchema and card.annotations == tool.annotations
+        assert len(card.description) < len(tool.description)
+        assert card.description.endswith(PIN_POINTER)
+        for prop, spec in card.inputSchema["properties"].items():
+            text = spec.get("description")
+            if text:
+                assert len(text) <= PIN_PARAM_CHARS or "." not in text[:-1], (name, prop)
+                assert " ".join(
+                    tool.inputSchema["properties"][prop]["description"].split()
+                ).startswith(text), (name, prop)
+    # the batch syntax a caller needs survives the cut
+    steps = listed["cad_batch"].inputSchema["properties"]["steps"]["description"]
+    assert "'bind'" in steps and "$name" in steps
+
+
+async def test_describe_tool_gives_a_pinned_tool_its_untouched_card():
+    server._apply_discovery_mode("off")
+    async with Client(server.mcp) as client:
+        full = {tool.name: tool for tool in await client.list_tools()}
+    server._apply_discovery_mode("search")
+    async with Client(server.mcp) as client:
+        card = await _describe(client, "cad_batch")
+        pinned = await client.call_tool(
+            "cad_batch", {"steps": [{"tool": "drawing_new"}, {"tool": "drawing_info"}]}
+        )
+    # W3: the full catalog lists the wire text (leading paragraphs + "Details:
+    # describe_tool."); describe_tool answers the whole docstring behind it
+    registered = {t.name: t for t in server._local_tool_components()}["cad_batch"]
+    assert full["cad_batch"].description == registered.description
+    assert card["description"] == full_description(registered)
+    assert card["description"].startswith(
+        full["cad_batch"].description.removesuffix(f"\n\n{DETAILS_POINTER}")
+    )
+    assert card["input_schema"] == full["cad_batch"].inputSchema
+    assert pinned.structured_content["ok"] is True, "a pin calls the registered tool"
+
+
+async def test_describe_tool_takes_several_names_in_one_turn():
+    server._apply_discovery_mode("search")
+    async with Client(server.mcp) as client:
+        both = (
+            await client.call_tool("describe_tool", {"names": ["entity_fillet", "layer_list"]})
+        ).structured_content
+        one = await _describe(client, "entity_fillet")
+    assert [card["name"] for card in both["tools"]] == ["entity_fillet", "layer_list"]
+    assert both["tools"][0] == one
+
+
+@pytest.mark.parametrize(
+    ("arguments", "pattern"),
+    [
+        ({}, "exactly one of `name`"),
+        ({"name": "layer_list", "names": ["layer_list"]}, "exactly one of `name`"),
+        ({"names": []}, "`names` is empty"),
+        ({"names": ["layer_list", "no_such_tool", "solid_box"]}, "'no_such_tool', 'solid_box'"),
+        ({"names": ["layer_list", "call_tool"]}, "synthetic search tool"),
+        ({"names": [f"t{i}" for i in range(MAX_DESCRIBE_NAMES + 1)]}, "25"),
+    ],
+)
+async def test_describe_tool_names_refusals_name_the_problem(arguments, pattern):
+    server._apply_discovery_mode("search")
+    async with Client(server.mcp) as client:
+        with pytest.raises(ToolError, match=pattern):
+            await client.call_tool("describe_tool", arguments)
+
+
+async def test_the_synthetic_texts_stay_under_a_thousand_characters(transform):
+    """1.8-11 (a): one line each; together they are the idle cost of search mode."""
+    total = 0
+    for tool in (
+        transform._make_search_tool(),
+        transform._make_call_tool(),
+        transform._make_describe_tool(),
+    ):
+        assert "\n" not in (tool.description or "").strip(), tool.name
+        total += len(tool.description or "")
+        for prop in tool.parameters["properties"].values():
+            total += len(prop.get("description", ""))
+    assert total <= 1_000
+    search = transform._make_search_tool().parameters["properties"]
+    assert search["risk"]["description"] == "any|write|read; filtered hits are reported"
+    assert search["limit"]["description"] == "default 5, max 25"
+
+
+async def test_the_synthetic_tools_carry_no_wire_noise(transform):
+    for tool in (
+        transform._make_search_tool(),
+        transform._make_call_tool(),
+        transform._make_describe_tool(),
+    ):
+        wire = tool.to_mcp_tool().model_dump(by_alias=True, mode="json", exclude_none=True)
+        assert "_meta" not in wire and "outputSchema" not in wire, tool.name
+        assert "additionalProperties" not in wire["inputSchema"], tool.name
+        assert "anyOf" not in json.dumps(wire["inputSchema"]), tool.name
 
 
 async def test_search_mode_is_reversible_and_attaches_only_once():
@@ -628,16 +820,30 @@ async def test_the_search_tool_answers_on_the_wire():
 
 
 async def test_the_risk_notice_survives_to_the_wire():
+    """The notice names every higher-risk hit the unfiltered search lists.
+
+    Which tools those are is incidental (the stock test above says why): the
+    tool descriptions merged on 2026-11-05 (#17-#20) moved ``entity_delete_many``
+    from the top five to sixth for this query, so the names are read from the
+    ``risk="any"`` answer instead of being pinned.
+    """
     server._apply_discovery_mode("search")
     async with Client(server.mcp) as client:
-        result = await client.call_tool(
-            "search_tools",
-            {"query": "how many entities are on the GEOMETRY layer", "risk": "read"},
+        unfiltered = await client.call_tool(
+            "search_tools", {"query": COUNTING_QUERY, "risk": "any"}
         )
+        result = await client.call_tool("search_tools", {"query": COUNTING_QUERY, "risk": "read"})
+    hidden = [
+        line.split(" ", 1)[0]
+        for line in unfiltered.content[0].text.splitlines()
+        if " (write) " in line or " (destructive) " in line
+    ]
+    assert hidden, unfiltered.content[0].text
     text = result.content[0].text
     assert "analysis_entity_stats" in text
     assert "Risk filter:" in text
-    assert "entity_delete_many" in text
+    for name in hidden:
+        assert name in text, f"{name} hidden by the filter but not named in: {text}"
 
 
 async def test_search_cannot_surface_a_tool_the_profile_disabled():
@@ -666,3 +872,240 @@ async def test_search_mode_does_not_shrink_what_the_server_reports_about_itself(
     server._apply_discovery_mode("search")
     assert await server._registered_tool_count() > 100
     assert len(await server._tool_groups()) > 5
+
+
+# ── describe_tool: one tool's full card, search mode only ──────────────────
+#
+# A search card lists required parameters only (discovery/serialize.py says
+# why). describe_tool is the other half of that trade: the whole input schema
+# of one tool, so a search-mode client never has to guess an optional argument
+# or learn it from a failed call.
+
+
+async def _describe(client, name: str) -> dict:
+    return (await client.call_tool("describe_tool", {"name": name})).structured_content
+
+
+def _refusal(excinfo, tool: str) -> str:
+    """The refusal itself, without the envelope FastMCP puts around it.
+
+    Both tools refuse with FastMCP's own ``NotFoundError("Unknown tool: ...")``.
+    The envelopes differ, measured: call_tool's refusal is raised by the
+    *nested* ``ctx.fastmcp.call_tool``, whose middleware already turned it into
+    an McpError, so the outer middleware labels the wrapped error
+    ``Internal error: Error calling tool 'call_tool': Not found: Unknown tool:
+    'x'``; describe_tool raises the NotFoundError itself and gets the accurate
+    ``Not found: Error calling tool 'describe_tool': Unknown tool: 'x'``.
+    """
+    text = str(excinfo.value).replace(f"Error calling tool '{tool}': ", "")
+    for envelope in ("Internal error: ", "Not found: "):
+        text = text.replace(envelope, "")
+    return text
+
+
+async def test_describe_tool_returns_the_full_mode_schema_of_every_visible_tool():
+    """The gate: for every tool call_tool accepts, the schema is the full-mode one."""
+    server._apply_discovery_mode("off")
+    async with Client(server.mcp) as client:
+        # W3: off mode lists describe_tool too (the split's pointer); it is synthetic
+        full = {
+            tool.name: tool for tool in await client.list_tools() if tool.name != "describe_tool"
+        }
+    registered = {t.name: t for t in server._local_tool_components()}
+    server._apply_discovery_mode("search")
+    async with Client(server.mcp) as client:
+        for name, tool in full.items():
+            card = await _describe(client, name)
+            assert card["name"] == name
+            assert card["input_schema"] == tool.inputSchema, name
+            # W3: the listing carries the wire text, describe_tool the full text
+            assert tool.description == registered[name].description, name
+            assert card["description"] == full_description(registered[name]), name
+            expected = (
+                tool.annotations.model_dump(mode="json", exclude_none=True)
+                if tool.annotations is not None
+                else {}
+            )
+            assert card["annotations"] == expected, name
+    assert len(full) > 100
+
+
+async def test_describe_tool_carries_risk_cost_pack_and_the_alias_vocabulary():
+    server._apply_discovery_mode("search")
+    async with Client(server.mcp) as client:
+        fillet = await _describe(client, "entity_fillet")
+        graph = await _describe(client, "pid_graph")
+        wipe = await _describe(client, "entity_delete_many")
+    record = aliases_for("entity_fillet")
+    assert fillet["risk"] == "write"
+    assert fillet["cost"] == "mutate"
+    assert fillet["pack"] == "core"
+    assert fillet["acad"] == list(record.acad)
+    assert "FILLET" in fillet["acad"]
+    assert fillet["synonyms"] == list(record.synonyms)
+    assert graph["pack"] == "pid"
+    assert graph["risk"] == "read"
+    assert wipe["risk"] == "destructive"
+    assert set(fillet) == {
+        "name",
+        "description",
+        "input_schema",
+        "annotations",
+        "risk",
+        "cost",
+        "pack",
+        "acad",
+        "synonyms",
+        "examples",
+    }
+
+
+async def test_describe_tool_shows_the_optional_parameters_a_search_card_leaves_out():
+    """The reason the tool exists: entity_list's search card says req: (none)."""
+    server._apply_discovery_mode("search")
+    async with Client(server.mcp) as client:
+        card = await _describe(client, "entity_list")
+    assert {"fields", "compact", "layer_filter"} <= set(card["input_schema"]["properties"])
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "solid_box",  # registered, hidden by the ENABLE_3D gate
+        "no_such_tool",  # never registered
+    ],
+)
+async def test_describe_tool_refuses_hidden_and_unknown_names_as_call_tool_does(name):
+    server._apply_discovery_mode("search")
+    async with Client(server.mcp) as client:
+        with pytest.raises(ToolError) as described:
+            await client.call_tool("describe_tool", {"name": name})
+        with pytest.raises(ToolError) as called:
+            await client.call_tool("call_tool", {"name": name, "arguments": {}})
+    assert _refusal(described, "describe_tool") == _refusal(called, "call_tool")
+    assert _refusal(described, "describe_tool") == f"Unknown tool: {name!r}"
+    assert "Not found: " in str(described.value)
+
+
+def _first_pid_tool_outside_lean() -> str:
+    return sorted(server.PACK_TOOL_NAMES["pid"] - server.LEAN_TOOL_NAMES)[0]
+
+
+@pytest.mark.parametrize(
+    ("profile", "packs", "pick"),
+    [
+        # TOOL_PACKS=core hides the pid pack
+        ("full", "core", lambda: "pid_graph"),
+        # TOOL_PROFILE=lean hides every tool outside the curated core
+        ("lean", "all", _first_pid_tool_outside_lean),
+    ],
+    ids=["pack", "profile"],
+)
+async def test_describe_tool_refuses_a_profile_or_pack_hidden_tool_as_call_tool_does(
+    monkeypatch, profile, packs, pick
+):
+    monkeypatch.setattr(config.settings, "tool_profile", profile)
+    monkeypatch.setattr(config.settings, "tool_packs", packs)
+    name = pick()
+    server._apply_discovery_mode("search")
+    try:
+        async with Client(server.mcp) as client:
+            with pytest.raises(ToolError) as described:
+                await client.call_tool("describe_tool", {"name": name})
+            with pytest.raises(ToolError) as called:
+                await client.call_tool("call_tool", {"name": name, "arguments": {}})
+    finally:
+        monkeypatch.undo()
+        await server._apply_tool_profile()
+    assert _refusal(described, "describe_tool") == _refusal(called, "call_tool")
+    assert _refusal(described, "describe_tool") == f"Unknown tool: {name!r}"
+    assert "Not found: " in str(described.value)
+
+
+@pytest.mark.parametrize("name", ["search_tools", "call_tool", "describe_tool"])
+async def test_describe_tool_refuses_the_synthetic_names(name):
+    """They are already advertised with their whole schema; a card would be a loop."""
+    server._apply_discovery_mode("search")
+    async with Client(server.mcp) as client:
+        with pytest.raises(ToolError, match="synthetic search tool"):
+            await client.call_tool("describe_tool", {"name": name})
+
+
+async def test_call_tool_refuses_describe_tool_like_the_other_synthetic_tools():
+    server._apply_discovery_mode("search")
+    async with Client(server.mcp) as client:
+        with pytest.raises(ToolError) as excinfo:
+            await client.call_tool(
+                "call_tool", {"name": "describe_tool", "arguments": {"name": "entity_fillet"}}
+            )
+    assert "'describe_tool' is a synthetic search tool" in str(excinfo.value)
+
+
+async def test_describe_tool_takes_one_name_or_several_and_reads_only(transform):
+    tool = transform._make_describe_tool()
+    assert tool.name == "describe_tool"
+    assert set(tool.parameters["properties"]) == {"name", "names"}
+    assert not tool.parameters.get("required")
+    assert tool.parameters["properties"]["names"]["maxItems"] == MAX_DESCRIBE_NAMES
+    assert tool.annotations is not None and tool.annotations.readOnlyHint is True
+
+
+async def test_describe_tool_is_not_a_registered_tool():
+    """Synthetic (listed by a transform in both modes since W3): the registry and
+    every count stay untouched."""
+    assert "describe_tool" not in {t.name for t in await server._registered_tools()}
+
+
+# ── examples: the docstring's own, never invented ──────────────────────────
+
+
+async def test_examples_come_only_from_the_docstrings_own_example_blocks():
+    server._apply_discovery_mode("search")
+    visible = {t.name for t in await server._registered_tools()} - server.SOLID_TOOL_NAMES
+    async with Client(server.mcp) as client:
+        cards = {name: await _describe(client, name) for name in sorted(visible)}
+    with_examples = {name for name, card in cards.items() if card["examples"]}
+    for name in with_examples:
+        description = cards[name]["description"]
+        for example in cards[name]["examples"]:
+            for line in example.splitlines():
+                assert line.strip() in description, (name, line)
+    assert {
+        "entity_create_polyline",
+        "entity_batch_create",
+        "entity_batch_modify",
+        "entity_list",
+        "selection_get",
+        "system_run_command",
+        "system_run_lisp",
+    } <= with_examples
+    # a docstring with no example block gets none - nothing is made up
+    assert cards["entity_fillet"]["examples"] == []
+    assert cards["system_run_command"]["examples"] == [
+        "'_LINE 0,0 100,0 \\n'.",
+        "'_-LINETYPE _LOAD CENTER acad.lin\\n\\n'.",
+    ]
+    assert cards["selection_get"]["examples"] == [
+        'sel = selection_get()\ndimension_auto(sel["handles"], style="chain")'
+    ]
+
+
+async def test_an_inline_example_is_the_rest_of_its_line():
+    text = "Draw it.\n\nExample: points=[[0,0],[1,0]], closed=true\n"
+    assert docstring_examples(text) == ["points=[[0,0],[1,0]], closed=true"]
+
+
+async def test_a_literal_block_is_dedented_and_kept_whole():
+    text = "Do it like so::\n\n    a = 1\n      b = 2\n\nAfter the block.\n"
+    assert docstring_examples(text) == ["a = 1\n  b = 2"]
+
+
+async def test_an_example_heading_takes_the_indented_block_below_it():
+    text = "Examples:\n    f(1)\n    f(2)\n\nNot an example.\n"
+    assert docstring_examples(text) == ["f(1)\nf(2)"]
+
+
+async def test_prose_that_merely_mentions_an_example_yields_nothing():
+    assert docstring_examples("Returns, for example, the handle.\n") == []
+    assert docstring_examples("") == []
+    assert docstring_examples(None) == []
