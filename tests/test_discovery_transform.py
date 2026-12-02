@@ -465,7 +465,7 @@ async def test_the_serializer_is_far_smaller_than_stock_json(transform, catalog)
 
 TOP_K = 3
 
-# Measured on the tuning set with the scorer frozen: top-1 83/92 (90.2%),
+# Measured on the tuning set with the scorer frozen: top-1 82/92 (89.1%),
 # top-3 92/92 (100%). The bars sit below those, not on them.
 TUNING_TOP1_BAR = 0.85
 TUNING_TOP3_BAR = 0.94
