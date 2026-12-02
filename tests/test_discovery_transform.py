@@ -436,8 +436,8 @@ async def test_the_serializer_is_far_smaller_than_stock_json(transform, catalog)
 
 TOP_K = 3
 
-# Measured on the tuning set with the scorer frozen: top-1 47/51 (92.2%),
-# top-3 50/51 (98.0%). The bars sit below those, not on them.
+# Measured on the tuning set with the scorer frozen: top-1 83/92 (90.2%),
+# top-3 92/92 (100%). The bars sit below those, not on them.
 TUNING_TOP1_BAR = 0.85
 TUNING_TOP3_BAR = 0.94
 
@@ -446,12 +446,12 @@ TUNING_TOP3_BAR = 0.94
 # scores the same on data it never saw is the exception, not the expectation.
 HOLDOUT_TOP3_BAR = 0.80
 
-# A tuning case that fails for a reason this module cannot fix. "smaller" and
-# "by half" appear nowhere in discovery/aliases.py (which has "shrink" but not
-# "smaller"), so no scoring change reaches entity_scale — only a corpus edit
-# does, and the corpus is a separate deliverable. Left in the set rather than
-# quietly deleted: it is the honest ceiling of an alias-driven approach.
-KNOWN_CORPUS_GAPS = {"make the whole shape smaller by half"}
+# Tuning cases that fail for a reason this module cannot fix: the words are
+# absent from discovery/aliases.py, so no scoring change reaches the tool — only
+# a corpus edit does. A gap is listed here (xfail) rather than deleted from the
+# set. Empty since "make the whole shape smaller by half" was closed by giving
+# entity_scale "make it smaller" / "scale down" / "half the size".
+KNOWN_CORPUS_GAPS: frozenset[str] = frozenset()
 
 
 def _tuning_params():

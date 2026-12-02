@@ -885,7 +885,16 @@ TOOL_ALIASES: dict[str, ToolAliases] = {
     ),
     "entity_scale": ToolAliases(
         acad=("SCALE", "SC"),
-        synonyms=("scale", "resize", "enlarge", "shrink", "make it bigger"),
+        synonyms=(
+            "scale",
+            "resize",
+            "enlarge",
+            "shrink",
+            "make it bigger",
+            "make it smaller",
+            "scale down",
+            "half the size",
+        ),
     ),
     "entity_set_properties": ToolAliases(
         acad=("PROPERTIES", "CHPROP", "CHANGE", "MATCHPROP", "PR"),
