@@ -91,6 +91,14 @@ Vérifiez ensuite avec `claude mcp list`.
 
 Créez `~/.cursor/mcp.json` (ou `.cursor/mcp.json` dans un projet) avec le même bloc `mcpServers` que pour Claude Desktop.
 
+## 4 bis. iPad (Claude Code dans le cloud)
+
+L'iPad ne peut pas lancer de serveur MCP local, et AutoCAD n'y existe pas. On passe donc par Claude Code dans l'app Claude : la session tourne dans un conteneur cloud, où le serveur fonctionne avec le moteur DXF.
+
+1. Ce dépôt contient un `.mcp.json` qui déclare le serveur `autocad`. Les dessins sont limités au dossier `dessins/`.
+2. Dans l'environnement cloud, il faut un script d'installation qui lance `uv sync --locked --extra pdf --extra office` dans le dossier du dépôt.
+3. Ouvrez une session Claude Code sur ce dépôt depuis l'app, puis demandez par exemple : *« Dessine une bride Ø120 avec 4 trous M10 sur un cartouche A3 et envoie-moi le PDF. »* Claude renvoie le DXF, le PDF ou le PNG dans la conversation, et vous l'ouvrez sur l'iPad (AutoCAD Web, visionneuse DXF, Fichiers).
+
 ## 5. Variables utiles
 
 | Variable | Valeurs | Conseil |
